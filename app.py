@@ -439,10 +439,20 @@ def build_prompt(notes_text: str, include_summary: bool, include_quiz: bool, num
 
 
 MODEL_FALLBACK_ORDER = [  # List of Gemini models to try in exact order if one fails or times out
-    "gemini-helium",  # First choice model
-    "gemini-3-flash-preview",  # Second choice fallback model
-    "gemini-3.1-flash-lite",  # Third choice fast fallback model
+    "gemini-3-flash-preview",  # First choice fast model
+    "gemini-3.1-flash-lite",  # Second choice lightweight fallback
+    "gemini-3.5-flash-lite",  # Third choice lightweight fallback
+    "gemini-helium",  # Fourth choice fallback model
 ]  # End of fallback model list
+
+
+def classify_fallback_error(model_errors: list) -> str:  # Pick a friendly message based on the actual errors returned
+    combined_errors = " ".join(err for _, err in model_errors).lower()  # Combine all error messages in lowercase for checking
+    if any(token in combined_errors for token in ("503", "429", "resource_exhausted", "rate limit", "quota", "overloaded", "unavailable")):  # Traffic or rate-limit errors
+        return "Too much traffic right now, please try again in a moment."  # Friendly message for 503/429 traffic issues
+    if any(token in combined_errors for token in ("401", "403", "api key", "api_key", "unauthenticated", "unauthorized", "permission_denied", "invalid key")):  # Auth or key errors
+        return "API key error: Please check that GEMINI_API_KEY is valid and properly configured."  # Friendly message for key problems
+    return "Something went wrong while generating your response. Please try again."  # General fallback error message
 
 
 def create_gemini_client() -> genai.Client:  # Define a helper function to create a configured Gemini client
@@ -450,7 +460,7 @@ def create_gemini_client() -> genai.Client:  # Define a helper function to creat
     return genai.Client(  # Create the client with the resolved API key
         api_key=api_key,  # Pass the key explicitly so Streamlit Cloud secrets work seamlessly
         http_options=types.HttpOptions(  # Configure HTTP request options for Gemini calls
-            timeout=25000,  # Wait up to 25,000 ms (25 seconds) per model so fallback happens quickly
+            timeout=30000,  # Wait up to 30,000 ms (30 seconds) per model so fallback happens quickly
             retry_options=types.HttpRetryOptions(attempts=1),  # Try each model only once before falling back
         ),  # Finish HTTP options configuration
     )  # Return the configured Gemini client
@@ -511,9 +521,10 @@ if generate_clicked:  # Run the main logic only after the user clicks Generate
                 num_questions=int(num_questions),  # Pass the number of quiz questions as an integer
             )  # Finish building the prompt
 
-            client = create_gemini_client()  # Create the Gemini client with 25s timeout and attempts=1 per model
+            client = create_gemini_client()  # Create the Gemini client with 30s timeout and attempts=1 per model
             result_text = None  # Initialize the result variable before trying any model
             used_model = None  # Track which model succeeded so we can display it in a caption
+            model_errors = []  # Record each failed model and its exact error for technical details
 
             with st.spinner("Generating with Gemini..."):  # Show a loading spinner while trying the fallback models
                 for model_name in MODEL_FALLBACK_ORDER:  # Loop through each model in the exact priority order
@@ -527,7 +538,9 @@ if generate_clicked:  # Run the main logic only after the user clicks Generate
                             result_text = candidate_text  # Save the successful output
                             used_model = model_name  # Record which model produced this output
                             break  # Stop trying fallback models because we got a valid response
-                    except Exception:  # Catch timeouts or any API error from the current model
+                        model_errors.append((model_name, "Empty response returned by model."))  # Log empty output as a failure
+                    except Exception as api_error:  # Catch timeouts or any API error from the current model
+                        model_errors.append((model_name, str(api_error)))  # Save the exact error message for this model
                         continue  # Automatically move on to the next model in the list
 
             if result_text and used_model:  # Check if any model succeeded with non-empty text
@@ -535,11 +548,14 @@ if generate_clicked:  # Run the main logic only after the user clicks Generate
                 st.session_state["plain_text_output"] = latex_to_unicode(result_text)  # Pre-convert to Unicode once with no extra API call
                 st.session_state["base_filename"] = Path(uploaded_file.name).stem  # Save the original filename without extension
                 st.session_state["used_model"] = used_model  # Save the winning model name to show in the caption
-            else:  # Run this block only if all three models failed or timed out
+            else:  # Run this block only if all models in the fallback list failed
                 st.session_state.pop("generated_output", None)  # Clear any old raw output from session state
                 st.session_state.pop("plain_text_output", None)  # Clear any old plain-text output from session state
                 st.session_state.pop("used_model", None)  # Clear any old model caption from session state
-                st.error("too much traffic right now")  # Show the requested error message when all three models fail
+                st.error(classify_fallback_error(model_errors))  # Show a clean user-facing error based on the actual error type
+                with st.expander("Technical details"):  # Add a collapsed expander listing every failed model and error
+                    for failed_model, err_text in model_errors:  # Loop through each model that was tried
+                        st.markdown(f"- **`{failed_model}`**: `{err_text}`")  # Show the exact error returned by that model
 
 if "generated_output" in st.session_state:  # Display the saved result if one is available in session state
     saved_output = st.session_state["generated_output"]  # Load the saved Markdown/LaTeX result from session state
@@ -548,9 +564,9 @@ if "generated_output" in st.session_state:  # Display the saved result if one is
     saved_model = st.session_state.get("used_model", "")  # Load the name of the model that generated this result
 
     st.subheader("Result")  # Add a heading above the generated result
-    if saved_model:  # Show which model succeeded right below the Result heading
-        st.caption(f"Generated with: {saved_model}")  # Display the winning model name in a small caption
     st.markdown(format_math_for_streamlit(saved_output))  # Put each $$ on its own line so Streamlit renders multi-line math cleanly
+    if saved_model:  # Show which model succeeded at the bottom of the output
+        st.caption(f"Generated with: {saved_model}")  # Display the winning model name in a subtle caption
 
     file_format = st.selectbox(  # Add a dropdown menu to pick the download file format
         "Choose download format",  # Label shown above the dropdown
